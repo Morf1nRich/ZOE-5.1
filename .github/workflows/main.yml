@@ -1,0 +1,38 @@
+name: Проверка графика 5.1
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # каждые 10 минут (GitHub может задерживать запуск)
+  workflow_dispatch:         # кнопка ручного запуска
+
+permissions:
+  contents: write            # чтобы сохранять state.json в репозиторий
+
+concurrency:
+  group: zoe-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests beautifulsoup4
+
+      - name: Проверить сайт
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python zoe_bot.py
+
+      - name: Сохранить состояние
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || (git commit -m "Обновлён state.json" && git push)
