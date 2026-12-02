@@ -1,7 +1,7 @@
 """
-Проверяет https://www.zoe.com.ua/outage/ и присылает в Telegram
-новые/изменённые графики отключений для очереди 5.1.
-Запускается по расписанию через GitHub Actions (.github/workflows/check.yml).
+Читает публичный Telegram-канал облэнерго (веб-версия t.me/s/...)
+и присылает в ваш Telegram новые/изменённые графики для очереди 5.1.
+Запускается по расписанию через GitHub Actions (.github/workflows/main.yml).
 Нужны секреты репозитория TG_TOKEN и TG_CHAT_ID.
 """
 import hashlib
@@ -13,9 +13,11 @@ from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
-URL = "https://www.zoe.com.ua/outage/"
+# ↓↓↓ Впишите сюда имя канала без @ (например, для @example_channel -> "example_channel")
+CHANNEL = "zoe_alarm"
 QUEUE = "5.1"
 
+URL = f"https://t.me/s/{CHANNEL}"
 STATE_FILE = Path(__file__).with_name("state.json")
 
 TG_TOKEN = os.environ["TG_TOKEN"]
@@ -23,42 +25,47 @@ TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (outage-notifier)"}
 
-# Строка с очередью: "5.1: 08:00 – 12:00, 16:00 – 20:00" / "5.1 - ..." / "черга 5.1 ..."
+# Строка с очередью: "5.1: 08:00 – 12:00" / "5.1 - ..." / "Черга 5.1: ..."
 QUEUE_RE = re.compile(rf"(?<![\d.]){re.escape(QUEUE)}(?![\d])\s*[:\-–—]?\s*(.*)")
-# Любая строка очереди вида "4.2: ..." — это не заголовок
-ANY_QUEUE_RE = re.compile(r"\s*\d\.\d\s*[:\-–—]")
-# Заголовок записи с датой: "ГПВ на 02.12.2026", "графік ... 2 грудня" и т.п.
-DATE_RE = re.compile(r"\d{1,2}\.\d{1,2}(\.\d{2,4})?|\d{1,2}\s+(січня|лютого|березня|квітня|травня|"
-                     r"червня|липня|серпня|вересня|жовтня|листопада|грудня)", re.I)
 
 
-def fetch_lines() -> list[str]:
+def fetch_posts() -> list[dict]:
+    """Последние посты канала: [{id, link, date, text}] от старых к новым."""
     r = requests.get(URL, headers=HEADERS, timeout=30)
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer", "header"]):
-        tag.decompose()
-    text = soup.get_text("\n")
-    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+    posts = []
+    for msg in soup.select("div.tgme_widget_message[data-post]"):
+        text_el = msg.select_one("div.tgme_widget_message_text")
+        if not text_el:
+            continue  # пост без текста (только картинка)
+        for br in text_el.find_all("br"):
+            br.replace_with("\n")
+        time_el = msg.select_one("time[datetime]")
+        post = msg["data-post"]  # "channel/12345"
+        posts.append({
+            "id": post,
+            "link": f"https://t.me/{post}",
+            "date": time_el["datetime"][:16].replace("T", " ") if time_el else "",
+            "text": text_el.get_text(),
+        })
+    return posts
 
 
-def extract_schedules(lines: list[str]) -> list[dict]:
-    """Возвращает список {title, schedule} для каждой записи, где упомянута 5.1."""
-    result, title = [], ""
-    for ln in lines:
-        if DATE_RE.search(ln) and len(ln) < 200 and not ANY_QUEUE_RE.match(ln):
-            title = ln
-        m = QUEUE_RE.search(ln)
-        if m:
-            sched = m.group(1).strip() or "(время не указано)"
-            item = {"title": title, "schedule": sched}
-            if item not in result:
-                result.append(item)
-    return result
+def extract(post: dict) -> dict | None:
+    """Достаёт из поста заголовок (первая строка) и строки с нужной очередью."""
+    lines = [ln.strip() for ln in post["text"].splitlines() if ln.strip()]
+    found = [m.group(1).strip() or "(время не указано)"
+             for ln in lines if (m := QUEUE_RE.search(ln))]
+    if not found:
+        return None
+    return {"id": post["id"], "link": post["link"], "date": post["date"],
+            "title": lines[0][:200], "schedule": "\n".join(found)}
 
 
-def item_id(item: dict) -> str:
-    return hashlib.sha1(f"{item['title']}|{item['schedule']}".encode()).hexdigest()
+def item_key(item: dict) -> str:
+    # Ключ включает текст графика: если пост отредактируют, придёт обновление.
+    return hashlib.sha1(f"{item['id']}|{item['schedule']}".encode()).hexdigest()
 
 
 def load_state() -> set[str]:
@@ -80,28 +87,26 @@ def send(text: str) -> None:
     ).raise_for_status()
 
 
-def check_once(seen: set[str], first_run: bool) -> None:
-    items = extract_schedules(fetch_lines())
-    new = [it for it in items if item_id(it) not in seen]
-    # При первом запуске присылаем только самую свежую запись, чтобы не заспамить.
-    if first_run:
-        new = new[:1]
-    for it in reversed(new):  # от старых к новым
-        send(f"⚡ Очередь {QUEUE}\n{it['title']}\n\n{it['schedule']}\n\n{URL}")
-    seen.update(item_id(it) for it in items)
-    save_state(seen)
-
-
 def main() -> None:
-    # Одна проверка за запуск: расписание задаёт GitHub Actions.
     seen = load_state()
-    lines = fetch_lines()
-    print(f"Страница загружена, строк текста: {len(lines)}")
-    found = extract_schedules(lines)
-    print(f"Найдено записей с {QUEUE}: {len(found)}")
-    for it in found[:5]:
-        print(" -", it["title"], "|", it["schedule"])
-    check_once(seen, first_run=not seen)
+    first_run = not seen
+
+    posts = fetch_posts()
+    print(f"Загружено постов с текстом: {len(posts)}")
+    items = [it for p in posts if (it := extract(p))]
+    print(f"Постов с очередью {QUEUE}: {len(items)}")
+    for it in items[-5:]:
+        print(" -", it["date"], "|", it["title"], "|", it["schedule"].replace("\n", " / "))
+
+    new = [it for it in items if item_key(it) not in seen]
+    if first_run:
+        new = new[-1:]  # при первом запуске — только самый свежий пост
+    for it in new:
+        send(f"⚡ Очередь {QUEUE}\n{it['title']}\n\n{it['schedule']}\n\n{it['link']}")
+    print(f"Отправлено сообщений: {len(new)}")
+
+    seen.update(item_key(it) for it in items)
+    save_state(seen)
 
 
 if __name__ == "__main__":
